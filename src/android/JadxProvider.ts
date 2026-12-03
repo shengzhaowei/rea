@@ -1,21 +1,23 @@
+import {
+  fileStatStamp,
+  sameFileStatStamp,
+  type FileStatStamp,
+} from "../filesystem/FileStatStamp.js";
 import { snapshotEnvironment } from "../process/snapshotEnvironment.js";
 import { HOST_PLATFORM, type HostPlatform } from "../platform/HostPlatform.js";
 import type { AnalysisSettingsReader } from "../domain/analysisSettings.js";
-import {
-  ArtifactResourceScope,
-  AnalysisCleanupLease,
-} from "../resources/index.js";
-import type {
-  RetainedResourceScope,
-  ExecutionOptions,
-} from "../ports/AnalysisProvider.js";
+import { ArtifactResourceScope } from "../resources/index.js";
+import type { ExecutionOptions } from "../ports/AnalysisProvider.js";
 import { analysisClientFailureForOperation } from "../providers/AnalysisClientFailure.js";
 import { throwIfJadxInterrupted } from "./JadxInterruption.js";
 import type { BigIntStats } from "node:fs";
 import { chmod, copyFile, lstat } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { AndroidAnalysisPort } from "../ports/android/AndroidAnalysisPort.js";
+import type {
+  AndroidAnalysisExecution,
+  AndroidAnalysisPort,
+} from "../ports/android/AndroidAnalysisPort.js";
 import { AnalysisError } from "../domain/analysisErrorBase.js";
 import { AnalysisCleanupRelease } from "../domain/analysisCleanupRelease.js";
 import {
@@ -299,11 +301,7 @@ const cleanup = async (
 };
 
 interface VerifiedFileDigest {
-  readonly dev: bigint;
-  readonly ino: bigint;
-  readonly size: bigint;
-  readonly mtimeNs: bigint;
-  readonly ctimeNs: bigint;
+  readonly stamp: FileStatStamp;
   readonly sha256: string;
 }
 
@@ -311,16 +309,6 @@ const MAX_VERIFIED_DIGEST_ENTRIES = 16;
 
 const isRegularNonSymlinkFile = (observed: BigIntStats): boolean =>
   observed.isFile() && !observed.isSymbolicLink();
-
-const sameFileStat = (
-  expected: Omit<VerifiedFileDigest, "sha256">,
-  observed: BigIntStats,
-): boolean =>
-  observed.dev === expected.dev &&
-  observed.ino === expected.ino &&
-  observed.size === expected.size &&
-  observed.mtimeNs === expected.mtimeNs &&
-  observed.ctimeNs === expected.ctimeNs;
 
 interface RetainedSession {
   readonly key: string;
@@ -330,6 +318,8 @@ interface RetainedSession {
   readonly jarHash: string;
   readonly bridgeHash: string;
   readonly bridgeIdentity: JadxBridgeIdentity;
+  /** Exact `--class-path` value this session's bridge JVM was launched with. */
+  readonly enginePath: string;
 }
 
 /** One serialized, immutable APK session per REA instance, retired on idle or shutdown. */
@@ -345,15 +335,7 @@ export class JadxProvider implements AndroidAnalysisPort {
   readonly #inspections = new Set<
     Promise<Awaited<ReturnType<typeof inspectJadxAvailability>>>
   >();
-  readonly #prerequisiteOwner: RetainedResourceScope = {
-    retain: (owner, resource) =>
-      this.#prerequisites.retain({
-        kind: "lease",
-        resource,
-        lease: AnalysisCleanupLease.forCloseOwner(owner, resource),
-      }),
-    run: (operation) => this.#prerequisites.run(operation),
-  };
+  readonly #prerequisiteOwner = this.#prerequisites.forCloseOwners();
   #closePromise: Promise<void> | undefined;
   constructor(
     readonly environment: Readonly<Record<string, string | undefined>>,
@@ -681,43 +663,38 @@ export class JadxProvider implements AndroidAnalysisPort {
         const retired = await this.#retire();
         if (!retired.ok) return retired;
       }
-      let retained = this.#retained;
-      if (retained === undefined) {
-        await validateJadxConfiguration(
-          configuration,
-          environment,
-          request.operation,
-          {
-            resourceOwner: this.#prerequisiteOwner,
-            signal,
-            operationDeadline: { signal: timeout, timeoutMs: timeoutMs.value },
-          },
-        );
-        root = await createJadxWorkspaceRoot(this.host.platform);
+      // Build one session. The engine class path is the snapshot copy by
+      // default; a bridge that never answers from it is retried once from
+      // the original engine file (see the fallback below). Validation runs
+      // once per call, before either build.
+      const buildRetained = async (
+        engineSource: "snapshot" | "original",
+      ): Promise<RetainedSession> => {
+        const freshRoot = await createJadxWorkspaceRoot(this.host.platform);
         const workspaceSignal =
-          root.failureSignal === undefined
+          freshRoot.failureSignal === undefined
             ? signal
-            : AbortSignal.any([signal, root.failureSignal]);
+            : AbortSignal.any([signal, freshRoot.failureSignal]);
         const retainSnapshot = (path: string, owner: OwnedFileHandle): void => {
           fileHandles.set(owner, path);
         };
         const engine = await snapshotAndroidEngine(
           configuration.jar,
           jarHash,
-          root.path,
+          freshRoot.path,
           request.operation,
           workspaceSignal,
           retainSnapshot,
         );
-        const snapshot = await snapshotAndroidTarget(
+        const freshSnapshot = await snapshotAndroidTarget(
           target.path,
           target.sha256,
-          root.path,
+          freshRoot.path,
           request.operation,
           workspaceSignal,
           retainSnapshot,
         );
-        const bridge = join(root.path, "ReaJadxBridge.java");
+        const bridge = join(freshRoot.path, "ReaJadxBridge.java");
         await copyFile(BRIDGE_SOURCE, bridge);
         await chmod(bridge, 0o400);
         const copiedBridgeHash = await hashAndroidSource(
@@ -733,7 +710,9 @@ export class JadxProvider implements AndroidAnalysisPort {
             undefined,
           );
         throwIfJadxInterrupted(workspaceSignal);
-        session = new JadxSession(
+        const enginePath =
+          engineSource === "original" ? configuration.jar : engine.path;
+        const freshSession = new JadxSession(
           {
             command: configuration.java,
             // Java PATH shims may execute an interpreter or replace themselves.
@@ -742,50 +721,126 @@ export class JadxProvider implements AndroidAnalysisPort {
             arguments: [
               ...configuration.jvmArguments,
               "--class-path",
-              engine.path,
+              enginePath,
               bridge,
             ],
-            cwd: root.path,
+            cwd: freshRoot.path,
             hostEnvironment: environment,
             signal: workspaceSignal,
           },
           this.launcher,
+          this.environment,
+          this.settings,
         );
-        retained = {
+        return {
           key,
-          root,
-          session,
-          snapshot,
+          root: freshRoot,
+          session: freshSession,
+          snapshot: freshSnapshot,
           jarHash: engine.sha256,
           bridgeHash,
           bridgeIdentity,
+          enginePath,
         };
+      };
+      let retained = this.#retained;
+      if (retained === undefined) {
+        await validateJadxConfiguration(
+          configuration,
+          environment,
+          request.operation,
+          {
+            resourceOwner: this.#prerequisiteOwner,
+            signal,
+            operationDeadline: { signal: timeout, timeoutMs: timeoutMs.value },
+          },
+        );
+        retained = await buildRetained("snapshot");
       }
+      // Retain before executing so the fallback below can retire this
+      // session through the same path as any other failure. The outer
+      // catch still clears it on failure, and a successful call keeps it.
+      this.#retained = retained;
       root = retained.root;
       session = retained.session;
-      const activeSignal =
-        root.failureSignal === undefined
-          ? signal
-          : AbortSignal.any([signal, root.failureSignal]);
-      const { snapshot } = retained;
-      const outcome = ok(
-        await session.execute({
+      const executeRetained = (current: RetainedSession) =>
+        current.session.execute({
           request,
           target,
-          snapshot,
-          jarHash: retained.jarHash,
-          bridgeHash: retained.bridgeHash,
-          bridgeIdentity: retained.bridgeIdentity,
-          signal: activeSignal,
+          snapshot: current.snapshot,
+          jarHash: current.jarHash,
+          bridgeHash: current.bridgeHash,
+          bridgeIdentity: current.bridgeIdentity,
+          signal:
+            current.root.failureSignal === undefined
+              ? signal
+              : AbortSignal.any([signal, current.root.failureSignal]),
           timeoutMs: timeoutMs.value,
           mapping: mapping.value,
           resources: this.#prerequisites,
           deadline: timeout,
-        }),
-      );
+        });
+      let execution: AndroidAnalysisExecution;
+      try {
+        execution = await executeRetained(retained);
+      } catch (cause) {
+        // The bridge never answered from the snapshot engine (issue #8499:
+        // the JVM stalls opening the snapshot engine.jar on some Windows
+        // hosts while the same JAR answers from its original path). Retire
+        // that session and try once from the original engine file — but
+        // only when the transport observed no failure at all. A silent,
+        // still-running bridge means the connect timed out with nothing to
+        // report; any observed failure (process exit with diagnostics, a
+        // spawn or protocol failure, an interruption) is terminal and its
+        // diagnostics are the answer, so retrying would only replace them
+        // with a second attempt's. A session that already connected proved
+        // its engine path, so a later failure never retries; a retained
+        // session built from the original file is never retried either.
+        if (
+          retained.enginePath === configuration.jar ||
+          signal.aborted ||
+          retained.session.initialized() ||
+          retained.session.transport.observedFailure() !== undefined
+        )
+          throw cause;
+        const snapshotEnginePath = retained.enginePath;
+        try {
+          const retired = await this.#retire();
+          // A failed retire keeps its own pending cleanup for close() to
+          // retry; report the original connect failure with that context
+          // rather than discarding it for the fallback.
+          if (!retired.ok) throw cause;
+          // The snapshot session is retired; clear the locals so a failure
+          // while rebuilding does not re-clean already-retired resources.
+          root = undefined;
+          session = undefined;
+          retained = await buildRetained("original");
+          this.#retained = retained;
+          root = retained.root;
+          session = retained.session;
+          execution = await executeRetained(retained);
+          execution = {
+            ...execution,
+            limitations: [
+              ...execution.limitations,
+              `The Android bridge did not answer from the workspace snapshot engine at ${snapshotEnginePath}; this session runs the original engine file at ${configuration.jar} instead. The snapshot engine path is not verified on this host.`,
+            ],
+          };
+        } catch (fallbackCause) {
+          // A cancellation or deadline that lands while the fallback is
+          // rebuilding must not replace the connect failure that triggered
+          // it; the retry's own failure (for example, the original engine
+          // also failing to start) is reported as-is.
+          if (signal.aborted) throw cause;
+          throw fallbackCause;
+        }
+      }
+      const activeSignal =
+        retained.root.failureSignal === undefined
+          ? signal
+          : AbortSignal.any([signal, retained.root.failureSignal]);
       throwIfJadxInterrupted(activeSignal);
-      this.#retained = retained;
-      return outcome;
+      return ok(execution);
     } catch (cause) {
       const failure = captureJadxFailure({
         cause,
@@ -838,7 +893,7 @@ export class JadxProvider implements AndroidAnalysisPort {
       cached !== undefined &&
       before !== undefined &&
       isRegularNonSymlinkFile(before) &&
-      sameFileStat(cached, before)
+      sameFileStatStamp(cached.stamp, before)
     ) {
       throwIfJadxInterrupted(signal);
       return cached.sha256;
@@ -849,7 +904,7 @@ export class JadxProvider implements AndroidAnalysisPort {
       if (
         after !== undefined &&
         isRegularNonSymlinkFile(after) &&
-        sameFileStat(before, after)
+        sameFileStatStamp(before, after)
       ) {
         if (
           !this.#verifiedDigests.has(path) &&
@@ -859,11 +914,7 @@ export class JadxProvider implements AndroidAnalysisPort {
           if (oldest !== undefined) this.#verifiedDigests.delete(oldest);
         }
         this.#verifiedDigests.set(path, {
-          dev: after.dev,
-          ino: after.ino,
-          size: after.size,
-          mtimeNs: after.mtimeNs,
-          ctimeNs: after.ctimeNs,
+          stamp: fileStatStamp(after),
           sha256,
         });
       }
