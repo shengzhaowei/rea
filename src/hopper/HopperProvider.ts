@@ -23,12 +23,14 @@ import type {
   ProviderAvailability,
   ProviderIdentity,
   ProviderTargetSupport,
-  RetainedResourceScope,
 } from "../ports/AnalysisProvider.js";
 import type { AnalysisProfileCommitment } from "../domain/analysisProfile.js";
 import type { AppConfig } from "../config/types.js";
 import type { LinuxHopperLauncherVerification } from "../ports/LinuxHopperLauncherVerification.js";
-import { selectedHopperLauncherPath } from "../hopperPaths/HopperLauncherDiscovery.js";
+import {
+  hopperHostSupported,
+  selectedHopperLauncherPath,
+} from "../hopperPaths/HopperLauncherDiscovery.js";
 import type { BinaryTarget } from "../domain/binaryTargetTypes.js";
 import type { JsonValue } from "../domain/jsonValue.js";
 import type { Logger } from "pino";
@@ -67,9 +69,61 @@ import {
 } from "./HopperCallerReconciliation.js";
 import { analysisClientFailureForOperation } from "../providers/AnalysisClientFailure.js";
 
-import { hopperCapabilities } from "./HopperProviderCapabilities.js";
+import {
+  hopperCapabilities,
+  hopperSessionLimitations,
+  HOPPER_PREPARED_IMAGE_LIMITATION,
+  HOPPER_PRIVATE_COPY_LIMITATION,
+} from "./HopperProviderCapabilities.js";
 import { HOPPER_PROVIDER_IDENTITY } from "./HopperProviderMetadata.js";
 import { errorMessage } from "../kernel/errorMessage.js";
+
+/**
+ * Assemble one Hopper execution's limitations. The session entries are the
+ * subset of `limitations` that describe the provider session rather than the
+ * call, so a session owner may state them once and reference them
+ * afterwards; `limitations` still holds them.
+ */
+export const hopperExecutionLimitations = (options: {
+  readonly operation: AnalysisOperation;
+  readonly targetKind: BinaryTarget["kind"];
+  readonly preparedImagePresent: boolean;
+  readonly capabilityLimitations: readonly string[];
+  readonly reconciliationReason?: string;
+}): {
+  readonly limitations: readonly string[];
+  readonly sessionLimitations: readonly string[];
+} => {
+  const limitations = [
+    ...(options.reconciliationReason === undefined ||
+    options.operation !== "procedure_references"
+      ? []
+      : [options.reconciliationReason]),
+    ...(options.targetKind !== "executable"
+      ? []
+      : [
+          options.preparedImagePresent
+            ? HOPPER_PREPARED_IMAGE_LIMITATION
+            : HOPPER_PRIVATE_COPY_LIMITATION,
+        ]),
+    ...options.capabilityLimitations,
+    ...(options.operation === "read_bytes"
+      ? [
+          "Hopper byte reads stop at the containing segment's exclusive end; a readable prefix is returned with complete=false when the requested range crosses it.",
+        ]
+      : []),
+    ...(options.operation === "procedure_references"
+      ? [
+          "Native CallReference classifications and unresolved targets are preserved. Detailed reference flags and coverage beyond reported CallReference objects remain unknown.",
+        ]
+      : []),
+  ];
+  const sessionLimitations = hopperSessionLimitations(
+    options.targetKind,
+    options.preparedImagePresent,
+  ).filter((entry) => limitations.includes(entry));
+  return { limitations, sessionLimitations };
+};
 
 /** Concrete analysis provider backed by REA's private Hopper bridge. */
 export class HopperProvider implements AnalysisProviderCandidate {
@@ -78,15 +132,7 @@ export class HopperProvider implements AnalysisProviderCandidate {
   readonly #launcherSpelling: string;
   readonly #launcherPath: string;
   readonly #ownedResources = new ArtifactResourceScope();
-  readonly #inspectionOwner: RetainedResourceScope = {
-    retain: (owner, resource) =>
-      this.#ownedResources.retain({
-        kind: "lease",
-        resource,
-        lease: AnalysisCleanupLease.forCloseOwner(owner, resource),
-      }),
-    run: (operation) => this.#ownedResources.run(operation),
-  };
+  readonly #inspectionOwner = this.#ownedResources.forCloseOwners();
 
   /**
    * Host platform, injected so availability and launch-mode decisions can be
@@ -131,7 +177,7 @@ export class HopperProvider implements AnalysisProviderCandidate {
       launcher_path: this.#launcherSpelling,
       platform: this.platform,
     };
-    if (this.platform !== "darwin" && this.platform !== "linux")
+    if (!hopperHostSupported(this.platform))
       return {
         status: "unavailable",
         code: "unsupported_host",
@@ -406,8 +452,20 @@ export class HopperProvider implements AnalysisProviderCandidate {
       normalized: JsonValue,
       rawResult: JsonValue | null = null,
       reconciliationReason?: string,
-    ) =>
-      createAnalysisExecution(normalized, executionProvider, {
+    ) => {
+      const { limitations, sessionLimitations } = hopperExecutionLimitations({
+        operation,
+        targetKind: target.kind,
+        preparedImagePresent: preparedImage !== undefined,
+        capabilityLimitations:
+          this.capabilities().find(
+            (descriptor) => descriptor.operation === operation,
+          )?.limitations ?? [],
+        ...(reconciliationReason === undefined
+          ? {}
+          : { reconciliationReason }),
+      });
+      return createAnalysisExecution(normalized, executionProvider, {
         // Retain the source reply when an adapter-owned projection changes it.
         rawResult,
         ...(reconciliationReason === undefined
@@ -432,33 +490,10 @@ export class HopperProvider implements AnalysisProviderCandidate {
               },
             }
           : {}),
-        limitations: [
-          ...(reconciliationReason === undefined ||
-          operation !== "procedure_references"
-            ? []
-            : [reconciliationReason]),
-          ...(target.kind !== "executable"
-            ? []
-            : [
-                preparedImage === undefined
-                  ? "REA loaded a digest-verified private executable copy. Evidence identifies the selected original source; Hopper document names describe the private image. The owned image and its Hopper document close together."
-                  : "REA loaded a verified thin Mach-O image prepared from the original source. Identity and file offsets refer to the original file. The owned temporary image and its Hopper document close together, including on MCP shutdown.",
-              ]),
-          ...(this.capabilities().find(
-            (descriptor) => descriptor.operation === operation,
-          )?.limitations ?? []),
-          ...(operation === "read_bytes"
-            ? [
-                "Hopper byte reads stop at the containing segment's exclusive end; a readable prefix is returned with complete=false when the requested range crosses it.",
-              ]
-            : []),
-          ...(operation === "procedure_references"
-            ? [
-                "Native CallReference classifications and unresolved targets are preserved. Detailed reference flags and coverage beyond reported CallReference objects remain unknown.",
-              ]
-            : []),
-        ],
+        limitations,
+        sessionLimitations,
       });
+    };
     return {
       execute: async (operation, parameters, options) => {
         try {

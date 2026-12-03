@@ -2,6 +2,7 @@ import {
   HOPPER_PROVIDER_IDENTITY,
   HOPPER_OPERATIONS,
 } from "./HopperProviderMetadata.js";
+import type { BinaryTarget } from "../domain/binaryTargetTypes.js";
 import {
   DEFAULT_REGEX_MATCHING_DEADLINE,
   type RegexMatchingDeadline,
@@ -21,6 +22,38 @@ const MUTATING_OPERATIONS = new Set<string>([
   "set_inline_comment",
   "unset_bookmark",
 ]);
+
+/** Limitation every Hopper operation in one session shares. */
+export const HOPPER_COMPLETED_ANALYSIS_LIMITATION =
+  "Results depend on Hopper's completed static analysis.";
+
+/** Loaded-image fact for a digest-verified private executable copy. */
+export const HOPPER_PRIVATE_COPY_LIMITATION =
+  "REA loaded a digest-verified private executable copy. Evidence identifies the selected original source; Hopper document names describe the private image. The owned image and its Hopper document close together.";
+
+/** Loaded-image fact for a verified thin Mach-O image prepared from the original. */
+export const HOPPER_PREPARED_IMAGE_LIMITATION =
+  "REA loaded a verified thin Mach-O image prepared from the original source. Identity and file offsets refer to the original file. The owned temporary image and its Hopper document close together, including on MCP shutdown.";
+
+/**
+ * Entries of a Hopper execution's limitations that describe the provider
+ * session rather than the call: the completed-analysis base and the loaded
+ * image fact. The session owner states them once and references them
+ * afterwards; `limitations` still holds them.
+ */
+export const hopperSessionLimitations = (
+  targetKind: BinaryTarget["kind"],
+  preparedImagePresent: boolean,
+): readonly string[] => [
+  HOPPER_COMPLETED_ANALYSIS_LIMITATION,
+  ...(targetKind !== "executable"
+    ? []
+    : [
+        preparedImagePresent
+          ? HOPPER_PREPARED_IMAGE_LIMITATION
+          : HOPPER_PRIVATE_COPY_LIMITATION,
+      ]),
+];
 
 /** Source-owned capabilities without acquiring or probing a Hopper session. */
 export const hopperCapabilities = (
@@ -50,7 +83,7 @@ export const hopperCapabilities = (
           requiresRoot: false,
         }),
         limitations: Object.freeze([
-          "Results depend on Hopper's completed static analysis.",
+          HOPPER_COMPLETED_ANALYSIS_LIMITATION,
           ...(operation === "address_to_file_offset"
             ? [
                 "Original-file coordinates require source bytes matching the selected executable digest. A changed, unavailable, or database-only source retains native mapping facts in partial error evidence.",

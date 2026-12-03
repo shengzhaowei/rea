@@ -21,6 +21,7 @@ import {
 } from "../../tests/fixtures/idaMcp.js";
 import { nativeTools } from "./IdaNativeProtocol.js";
 import { IdaSessionClient } from "./IdaSessionClient.js";
+import { IDA_LIMITATIONS } from "./IdaProviderCapabilities.js";
 import { DEFAULT_REGEX_MATCHING_DEADLINE } from "../config/regexMatchingDeadline.js";
 import { functionDossierSchema } from "../domain/native/functionDossier.js";
 import { jsonValueSchema, type JsonValue } from "../domain/jsonValue.js";
@@ -297,6 +298,27 @@ describe("headless IDA producer pagination", () => {
   });
 });
 
+describe("IDA session limitations", () => {
+  it("names the shared session entries on an operation result", async () => {
+    const { client } = await fixture();
+    const result = await client.execute("list_procedures", {});
+    if (!result.ok) throw result.error;
+    expect(result.value.sessionLimitations).toEqual([...IDA_LIMITATIONS]);
+    for (const entry of IDA_LIMITATIONS)
+      expect(result.value.limitations).toContain(entry);
+    await client.close();
+  });
+
+  it("names the shared session entries on a health result", async () => {
+    const { client } = await fixture();
+    const result = await client.execute("health", {});
+    if (!result.ok) throw result.error;
+    expect(result.value.sessionLimitations).toEqual([...IDA_LIMITATIONS]);
+    expect(result.value.limitations).toEqual([...IDA_LIMITATIONS]);
+    await client.close();
+  });
+});
+
 describe("headless IDA modern string search failures", () => {
   it("rejects a producer error before returning page matches and retains both replies as partial evidence", async () => {
     const { producer, client } = await fixture("headless");
@@ -547,7 +569,17 @@ describe("attached IDA input identity and validation", () => {
       expect(await realpath(producer.inputPath)).not.toBe(
         await realpath(privateInput),
       );
-      expect(result.ok).toBe(false);
+      expect(result).toMatchObject({
+        ok: false,
+        error: {
+          _tag: "AnalysisOutputError",
+          diagnostics: {
+            identity_check: "opened_input",
+            reason:
+              "IDA opened a different input than the private admitted target copy.",
+          },
+        },
+      });
       expect(producer.calls.some(({ name }) => name === "list_funcs")).toBe(
         false,
       );
