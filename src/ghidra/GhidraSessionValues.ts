@@ -28,6 +28,7 @@ export const GHIDRA_SESSION_CAPABILITIES = [
 /** Methods that edit the session database; read-only bridges omit them. */
 export const GHIDRA_MUTATING_OPERATIONS: ReadonlySet<string> = new Set([
   "annotate_native_function",
+  "define_native_data_types",
   ...GHIDRA_NAMING_OPERATIONS,
 ]);
 
@@ -204,7 +205,7 @@ export const ghidraPdbLimitations = (
   const state = pdb.loaded === false ? "not loaded" : "load state unknown";
   return [
     ...limitations,
-    `${reference}Ghidra reports ${state}. Original names and types may be missing; an empty name search does not prove a procedure is absent. Use list_procedures and address-based analysis to inspect recovered functions. REA does not admit a caller-selected PDB companion.`,
+    `${reference}Ghidra reports ${state}. Original names and types may be missing; an empty name search does not prove a procedure is absent. Use list_procedures and address-based analysis to inspect recovered functions. REA copies the declared PDB file from the target's directory into the snapshot when present; a caller-selected PDB companion is not admitted.`,
   ];
 };
 
