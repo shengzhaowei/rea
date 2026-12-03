@@ -18,6 +18,7 @@ import {
 } from "node:fs/promises";
 import { dirname, join, parse, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { sha256File } from "./lib/verifier-file-sha256.mjs";
 import { verifyWindowsProtocolInput } from "./lib/windows-protocol-input.mjs";
 import { verifyWindowsJobMemoryLimit } from "./lib/windows-job-memory-limit.mjs";
 import { verifyVolumeRootAppendLease } from "./lib/windows-volume-root-append-lease.mjs";
@@ -32,6 +33,9 @@ if (process.platform !== "win32")
     "Windows native conformance requires a real Windows x64 host.",
   );
 const packageRoot = resolve(process.argv[2] ?? ".");
+const { quoteWindowsProcessArgument: quote } = await import(
+  pathToFileURL(join(packageRoot, "dist/windows/WindowsOwnedProcess.js"))
+);
 const { requireWindowsNativeAuthority } = await import(
   pathToFileURL(join(packageRoot, "dist/windows/WindowsNativeLoader.js"))
 );
@@ -113,11 +117,22 @@ const privateRuntimeAclObserver = String.raw`
   if ($owner -isnot $sid) { throw 'ACL owner observation must stay in SID form' }
   Trace-AclPhase 'owner-sid-read'
   $rules = $a.GetAccessRules($true, $true, $sid)
+  # An AppContainer token carries its package SID in its groups, under
+  # S-1-15-2- like ALL APPLICATION PACKAGES (S-1-15-2-1) but never equal to
+  # it. When one is present the private DACL must also allow it, so the
+  # observer reports it for the AppContainer branch of the assertion below.
+  # This never runs under AppContainer in CI; the branch is unexercised there.
+  $packageSid = $null
+  foreach ($group in [Security.Principal.WindowsIdentity]::GetCurrent().Groups) {
+    if ($group.Value -like 'S-1-15-2-*' -and $group.Value -ne 'S-1-15-2-1') { $packageSid = $group.Value }
+  }
   $trusteesOnlyUserAndSystem = $true
+  $trusteesOnlyUserSystemAndPackage = $true
   foreach ($rule in $rules) {
     $trustee = $rule.IdentityReference
     if ($trustee -isnot $sid) { throw 'ACL rule observation must stay in SID form' }
     if ($trustee.Value -ne $u.Value -and $trustee.Value -ne 'S-1-5-18') { $trusteesOnlyUserAndSystem = $false }
+    if ($trustee.Value -ne $u.Value -and $trustee.Value -ne 'S-1-5-18' -and $trustee.Value -ne $packageSid) { $trusteesOnlyUserSystemAndPackage = $false }
   }
   Trace-AclPhase 'rule-sids-read'
   [IO.File]::SetAttributes($p, [IO.FileAttributes]([int][IO.File]::GetAttributes($p) -bor 1))
@@ -126,6 +141,8 @@ const privateRuntimeAclObserver = String.raw`
     '{"protected":' + (Format-JsonBoolean $a.AreAccessRulesProtected) +
     ',"ownerMatchesUser":' + (Format-JsonBoolean ($owner.Value -eq $u.Value)) +
     ',"trusteesOnlyUserAndSystem":' + (Format-JsonBoolean $trusteesOnlyUserAndSystem) +
+    ',"trusteesOnlyUserSystemAndPackage":' + (Format-JsonBoolean $trusteesOnlyUserSystemAndPackage) +
+    ',"packageSid":' + ($null -eq $packageSid ? 'null' : ('"' + $packageSid + '"')) +
     ',"count":' + $rules.Count +
     ',"rootReadonly":' + (Format-JsonBoolean (([int][IO.File]::GetAttributes($p) -band 1) -ne 0)) + '}')
   Trace-AclPhase 'complete'
@@ -141,8 +158,6 @@ assert.doesNotMatch(
 const environment = Object.entries(process.env)
   .filter(([, value]) => value !== undefined)
   .map(([key, value]) => `${key}=${value}`);
-const quote = (value) =>
-  `"${value.replace(/(\\*)"/gu, '$1$1\\"').replace(/(\\+)$/u, "$1$1")}"`;
 const delay = () => new Promise((resolve) => setTimeout(resolve, 25));
 const exists = (path) =>
   access(path).then(
@@ -306,6 +321,68 @@ process.stdout.write(JSON.stringify({executable:basename(process.execPath),abiVe
       () => native.call("cutter_bridge_verify_directory", [sourceDirectory]),
       /owner|DACL/u,
     );
+    const threeTrusteesDirectory = join(workspace, "dacl-three-trustees");
+    const unrelatedPrincipalDirectory = join(
+      workspace,
+      "dacl-unrelated-principal",
+    );
+    await mkdir(threeTrusteesDirectory);
+    await mkdir(unrelatedPrincipalDirectory);
+    observeWithWindowsPowerShell(
+      String.raw`
+        $sid = [Security.Principal.SecurityIdentifier]
+        $u = [Security.Principal.WindowsIdentity]::GetCurrent().User
+        $sys = $sid::new('S-1-5-18')
+        $auth = $sid::new('S-1-5-11')
+        $rights = [Security.AccessControl.FileSystemRights]::FullControl
+        $inh = [Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
+        $prop = [Security.AccessControl.PropagationFlags]::None
+        $allow = [Security.AccessControl.AccessControlType]::Allow
+        function Set-ProtectedDirectoryTrustees([string]$target, [Security.Principal.SecurityIdentifier[]]$trustees) {
+          $ds = [Security.AccessControl.DirectorySecurity]::new()
+          $ds.SetOwner($u)
+          $ds.SetAccessRuleProtection($true, $false)
+          foreach ($t in $trustees) {
+            $ds.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($t, $rights, $inh, $prop, $allow))
+          }
+          [IO.Directory]::SetAccessControl($target, $ds)
+        }
+        Set-ProtectedDirectoryTrustees $env:REA_TEST_DACL_THREE_PATH @($u, $sys, $auth)
+        Set-ProtectedDirectoryTrustees $env:REA_TEST_DACL_UNRELATED_PATH @($u, $auth)
+      `,
+      {
+        REA_TEST_DACL_THREE_PATH: threeTrusteesDirectory,
+        REA_TEST_DACL_UNRELATED_PATH: unrelatedPrincipalDirectory,
+      },
+    );
+    assert.throws(
+      () =>
+        native.call("cutter_bridge_verify_directory", [threeTrusteesDirectory]),
+      (failure) => {
+        assert.equal(failure.code, "EACCES");
+        assert.equal(failure.win32Code, 5);
+        assert.equal(
+          failure.constraint,
+          "Private DACL contains unexpected trustees; ace_count=3 protected=1 token_user_equals_system=0 app_container=0",
+        );
+        return true;
+      },
+    );
+    assert.throws(
+      () =>
+        native.call("cutter_bridge_verify_directory", [
+          unrelatedPrincipalDirectory,
+        ]),
+      (failure) => {
+        assert.equal(failure.code, "EACCES");
+        assert.equal(failure.win32Code, 5);
+        assert.equal(
+          failure.constraint,
+          "Private DACL permits an unrelated principal; ace_count=2 protected=1 token_user_equals_system=0 app_container=0",
+        );
+        return true;
+      },
+    );
     report.controls.ordinaryDriveSeparatorsAndRequestedIdentity = true;
     // An owned runtime's DELETE lease conflicts with a fresh parent admission.
     // This produces a genuine sharing failure after successful authority caching,
@@ -412,12 +489,7 @@ process.stdout.write(JSON.stringify({executable:basename(process.execPath),abiVe
       await assert.rejects(rejected, /Runtime snapshot is still pending/u);
       const completed = await accepted;
       assert.equal(completed.source.requestedPath, requestedSource);
-      assert.equal(
-        completed.sha256,
-        createHash("sha256")
-          .update(await readFile(source))
-          .digest("hex"),
-      );
+      assert.equal(completed.sha256, await sha256File(source));
       assert.equal(
         await exists(join(snapshotOwner.observation.path, "rejected.bin")),
         false,
@@ -492,13 +564,27 @@ process.stdout.write(JSON.stringify({executable:basename(process.execPath),abiVe
           REA_TEST_PRIVATE_RUNTIME_PATH: runtime.path,
         }),
       );
-      assert.deepEqual(acl, {
-        protected: true,
-        ownerMatchesUser: true,
-        trusteesOnlyUserAndSystem: true,
-        count: 2,
-        rootReadonly: true,
-      });
+      if (acl.packageSid === null) {
+        assert.deepEqual(acl, {
+          protected: true,
+          ownerMatchesUser: true,
+          trusteesOnlyUserAndSystem: true,
+          trusteesOnlyUserSystemAndPackage: true,
+          packageSid: null,
+          count: 2,
+          rootReadonly: true,
+        });
+      } else {
+        // An AppContainer caller: the private DACL also allows the caller's
+        // own package SID, so the runtime root carries three trustees.
+        assert.equal(acl.protected, true);
+        assert.equal(acl.ownerMatchesUser, true);
+        assert.equal(acl.trusteesOnlyUserAndSystem, false);
+        assert.equal(acl.trusteesOnlyUserSystemAndPackage, true);
+        assert.equal(acl.count, 3);
+        assert.equal(acl.rootReadonly, true);
+        assert.match(acl.packageSid, /^S-1-15-2-(?!1$)/u);
+      }
       native.call("runtime_mkdir", [runtime.handle, "inputs"]);
       native.call("runtime_write", [
         runtime.handle,
@@ -570,12 +656,7 @@ process.stdout.write(JSON.stringify({executable:basename(process.execPath),abiVe
         /pending/u,
       );
       const snapshot = await pending;
-      assert.equal(
-        snapshot.sha256,
-        createHash("sha256")
-          .update(await readFile(source))
-          .digest("hex"),
-      );
+      assert.equal(snapshot.sha256, await sha256File(source));
       assert.equal(snapshot.source.requestedPath, source);
       await assert.rejects(
         writeFile(join(runtime.path, "inputs", "target.bin"), "replace"),

@@ -1,9 +1,12 @@
 #include "authority.hpp"
+#include "private_dacl.hpp"
 #include <sddl.h>
 #include <winternl.h>
 #include <cstddef>
 
 namespace rea {
+
+static_assert(kPrivateDaclAccessDenied == ERROR_ACCESS_DENIED);
 
 static std::wstring hex(const unsigned char* bytes, size_t count) {
   constexpr wchar_t digits[] = L"0123456789abcdef";
@@ -134,9 +137,17 @@ napi_value identity(napi_env env, HANDLE handle, const std::wstring& path, const
 struct Security {
   std::vector<unsigned char> user;
   std::array<unsigned char, SECURITY_MAX_SID_SIZE> system{};
+  // The caller's own AppContainer package SID, present only when the process
+  // token is an AppContainer. Without an ACE for it, the container token has
+  // no matching trustee and every object created with this DACL denies it.
+  std::vector<unsigned char> package;
+  bool appContainer = false;
   std::vector<unsigned char> acl;
   SECURITY_DESCRIPTOR descriptor{};
   PSID userSid() const { return reinterpret_cast<const TOKEN_USER*>(user.data())->User.Sid; }
+  PSID packageSid() const {
+    return reinterpret_cast<const TOKEN_APPCONTAINER_INFORMATION*>(package.data())->TokenAppContainer;
+  }
   Security() {
     Handle token;
     HANDLE raw;
@@ -148,12 +159,33 @@ struct Security {
     require(GetTokenInformation(token.get(), TokenUser, user.data(), size, &size), "Read current user SID failed");
     DWORD systemSize = system.size();
     require(CreateWellKnownSid(WinLocalSystemSid, nullptr, system.data(), &systemSize), "Create SYSTEM SID failed");
-    acl.resize(sizeof(ACL) + 2 * (sizeof(ACCESS_ALLOWED_ACE) - sizeof(DWORD)) + GetLengthSid(userSid()) + systemSize);
+    DWORD isAppContainer = 0;
+    DWORD appContainerSize = sizeof(isAppContainer);
+    require(GetTokenInformation(token.get(), TokenIsAppContainer, &isAppContainer, sizeof(isAppContainer),
+                                &appContainerSize),
+            "Read AppContainer token state failed");
+    appContainer = isAppContainer != 0;
+    if (appContainer) {
+      DWORD packageSize = 0;
+      GetTokenInformation(token.get(), TokenAppContainerSid, nullptr, 0, &packageSize);
+      require(packageSize >= sizeof(TOKEN_APPCONTAINER_INFORMATION), "Read AppContainer package SID failed");
+      package.resize(packageSize);
+      require(GetTokenInformation(token.get(), TokenAppContainerSid, package.data(), packageSize, &packageSize),
+              "Read AppContainer package SID failed");
+      require(packageSid() != nullptr, "Read AppContainer package SID failed");
+    }
+    const DWORD aceCount = appContainer ? 3 : 2;
+    acl.resize(sizeof(ACL) + aceCount * (sizeof(ACCESS_ALLOWED_ACE) - sizeof(DWORD)) + GetLengthSid(userSid()) +
+               systemSize + (appContainer ? GetLengthSid(packageSid()) : 0));
     auto access = reinterpret_cast<PACL>(acl.data());
     require(InitializeAcl(access, acl.size(), ACL_REVISION), "Initialize private DACL failed");
     for (PSID sid : {userSid(), static_cast<PSID>(system.data())})
       require(AddAccessAllowedAceEx(access, ACL_REVISION, OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
                                    FILE_ALL_ACCESS, sid), "Populate private DACL failed");
+    if (appContainer)
+      require(AddAccessAllowedAceEx(access, ACL_REVISION, OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
+                                   FILE_ALL_ACCESS, packageSid()),
+              "Populate private DACL failed");
     require(InitializeSecurityDescriptor(&descriptor, SECURITY_DESCRIPTOR_REVISION) &&
             SetSecurityDescriptorOwner(&descriptor, userSid(), FALSE) &&
             SetSecurityDescriptorDacl(&descriptor, TRUE, access, FALSE) &&
@@ -251,8 +283,15 @@ static void verifyPrivate(HANDLE handle, const std::wstring& path, bool root) {
   require(GetSecurityDescriptorControl(raw, &control, &revision), "Read DACL control flags failed", path);
   require(acl != nullptr && (control & SE_DACL_PRESENT) != 0 && (!root || (control & SE_DACL_PROTECTED) != 0),
           "Private object requires a present protected DACL", path, ERROR_ACCESS_DENIED);
-  require(acl->AceCount == 2, "Private DACL contains unexpected trustees", path, ERROR_ACCESS_DENIED);
-  bool user = false, system = false;
+  PrivateDaclTrusteeVerifier trustees({
+      acl != nullptr,
+      acl == nullptr ? 0u : static_cast<std::uint32_t>(acl->AceCount),
+      (control & SE_DACL_PROTECTED) != 0,
+      EqualSid(expected.userSid(), expected.system.data()) != FALSE,
+      expected.appContainer,
+  });
+  if (const auto countOutcome = trustees.verifyAceCount(); !countOutcome.ok)
+    throw Failure(countOutcome.constraint, path, countOutcome.win32Code);
   for (DWORD index = 0; index < acl->AceCount; ++index) {
     void* rawAce;
     require(GetAce(acl, index, &rawAce), "Read private DACL entry failed", path);
@@ -263,11 +302,16 @@ static void verifyPrivate(HANDLE handle, const std::wstring& path, bool root) {
                       (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE)),
             "Private DACL contains unsupported rights or ACE type", path, ERROR_ACCESS_DENIED);
     PSID sid = const_cast<DWORD*>(&ace->SidStart);
-    if (EqualSid(sid, expected.userSid())) user = true;
-    else if (EqualSid(sid, expected.system.data())) system = true;
-    else throw Failure("Private DACL permits an unrelated principal", path, ERROR_ACCESS_DENIED);
+    // The process user can be SYSTEM. That one ACE meets both trustee checks.
+    const bool isUser = EqualSid(sid, expected.userSid()) == TRUE;
+    const bool isSystem = EqualSid(sid, expected.system.data()) == TRUE;
+    const bool isPackage =
+        expected.appContainer && EqualSid(sid, expected.packageSid()) == TRUE;
+    if (const auto step = trustees.observeAce(isUser, isSystem, isPackage); !step.ok)
+      throw Failure(step.constraint, path, step.win32Code);
   }
-  require(user && system, "Private DACL must allow only current user and SYSTEM", path, ERROR_ACCESS_DENIED);
+  if (const auto done = trustees.finish(); !done.ok)
+    throw Failure(done.constraint, path, done.win32Code);
 }
 
 static std::unique_ptr<File> openPrivateBridgeDirectory(const std::wstring& path) {
@@ -683,13 +727,25 @@ static void completeSnapshot(napi_env env, napi_status status, void* pointer) {
   const auto reject = [&](const Failure& failure) {
     try {
       disposeSnapshot(*work->root, work->destination, work->path);
-      napi_reject_deferred(env, work->deferred, failureValue(env, failure));
+      deliverFailure(env, work->deferred, failure);
     } catch (const Failure& cleanupFailure) {
       Failure combined = failure;
       combined.cleanupConstraint = cleanupFailure.constraint;
       combined.cleanupWin32 = cleanupFailure.win32;
       combined.cleanupPath = cleanupFailure.path;
-      napi_reject_deferred(env, work->deferred, failureValue(env, combined));
+      deliverFailure(env, work->deferred, combined);
+    } catch (const std::exception& cleanupFailure) {
+      Failure combined = failure;
+      combined.cleanupConstraint = cleanupFailure.what();
+      combined.cleanupWin32 = ERROR_GEN_FAILURE;
+      combined.cleanupPath = work->path;
+      deliverFailure(env, work->deferred, combined);
+    } catch (...) {
+      Failure combined = failure;
+      combined.cleanupConstraint = "Unknown snapshot cleanup failure";
+      combined.cleanupWin32 = ERROR_GEN_FAILURE;
+      combined.cleanupPath = work->path;
+      deliverFailure(env, work->deferred, combined);
     }
   };
   try {
@@ -708,6 +764,8 @@ static void completeSnapshot(napi_env env, napi_status status, void* pointer) {
     reject(failure);
   } catch (const std::exception& failure) {
     reject(Failure(failure.what(), work->path, ERROR_GEN_FAILURE));
+  } catch (...) {
+    reject(Failure("Unknown native snapshot completion failure", work->path, ERROR_GEN_FAILURE));
   }
   if (work->source != nullptr) parkUnresolved(*work->root, work->source->handles);
   parkUnresolved(*work->root, work->destination);
@@ -723,17 +781,17 @@ static napi_value snapshot(napi_env env, napi_value rootValue, Runtime& root,
   // Retain the write lease with read-only sharing, but omit DELETE authority:
   // Java's RandomAccessFile reader shares read/write, not delete access.
   work->destination = createPrivateFile(root, relative, GENERIC_WRITE | GENERIC_READ | READ_CONTROL);
+  const auto label = string(env, std::string("REA admitted Windows snapshot"));
   napi_value promise;
   check(napi_create_promise(env, &work->deferred, &promise));
-  check(napi_create_reference(env, rootValue, 1, &work->rootReference));
-  const auto label = string(env, std::string("REA admitted Windows snapshot"));
-  root.snapshotCancelled.store(false);
   try {
+    check(napi_create_reference(env, rootValue, 1, &work->rootReference));
+    root.snapshotCancelled.store(false);
     check(napi_create_async_work(env, nullptr, label, copySnapshot, completeSnapshot, work.get(), &work->work));
     check(napi_queue_async_work(env, work->work));
   } catch (...) {
-    if (work->work) napi_delete_async_work(env, work->work);
-    napi_delete_reference(env, work->rootReference);
+    if (work->work != nullptr) napi_delete_async_work(env, work->work);
+    if (work->rootReference != nullptr) napi_delete_reference(env, work->rootReference);
     throw;
   }
   root.snapshotPending = true;
